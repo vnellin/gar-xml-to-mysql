@@ -1,0 +1,204 @@
+use quick_xml::events::Event;
+use quick_xml::reader::Reader;
+use std::env;
+use std::fs::File;
+use std::io::BufReader;
+use mysql::*;
+use mysql::prelude::*;
+use mysql::prelude::ToValue;
+use dotenv::dotenv;
+
+#[derive(Debug, Default)]
+struct AddressObject {
+    id: i64,
+    object_id: i64,
+    object_guid: String,
+    change_id: i64,
+    name: String,
+    type_name: String,
+    level: i32,
+    oper_type_id: i32,
+    prev_id: i64,
+    next_id: i64,
+    update_date: String,
+    start_date: String,
+    end_date: String,
+    is_actual: bool,
+    is_active: bool,
+    region: Option<i32>,
+}
+
+#[derive(Debug, Default)]
+struct AddressObjectType {
+    id: i64,
+    level: i32,
+    name: String,
+    shortname: String,
+    description: String,
+    update_date: String,
+    start_date: String,
+    end_date: String,
+    is_active: bool,
+}
+
+enum XmlFileType {
+    AddressObjects,
+    AddressObjectTypes,
+    Unknown,
+}
+
+fn parse_i64(s: &str) -> i64 {
+    s.parse().unwrap_or(0)
+}
+
+fn parse_i32(s: &str) -> i32 {
+    s.parse().unwrap_or(0)
+}
+
+fn parse_bool(s: &str) -> bool {
+    match s.to_lowercase().as_str() {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => false,
+    }
+}
+                obj.region = region;
+                objects.push(obj);
+                count += 1;
+                if count % 1000 == 0 {
+                    println!("Processed {} objects", count);
+                    insert_address_objects(conn, &objects)?;
+                    objects.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!("Error at position {}: {:?}", xml_reader.buffer_position(), e);
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !objects.is_empty() {
+        insert_address_objects(conn, &objects)?;
+    }
+
+    println!("Total processed: {} address objects", count);
+    println!("Data saved to MySQL table: address_objects");
+
+    Ok(())
+}
+
+fn insert_address_objects(conn: &mut PooledConn, objects: &[AddressObject]) -> Result<(), mysql::Error> {
+    let mut tx = conn.start_transaction(TxOpts::default())?;
+    let stmt = "INSERT INTO address_objects (id, object_id, object_guid, change_id, name, type_name, level, oper_type_id, prev_id, next_id, update_date, start_date, end_date, is_actual, is_active, region) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    for obj in objects {
+        let params: &[&dyn ToValue] = &[
+            &obj.id,
+            &obj.object_id,
+            &obj.object_guid,
+            &obj.change_id,
+            &obj.name,
+            &obj.type_name,
+            &obj.level,
+            &obj.oper_type_id,
+            &obj.prev_id,
+            &obj.next_id,
+            &obj.update_date,
+            &obj.start_date,
+            &obj.end_date,
+            &obj.is_actual,
+            &obj.is_active,
+            &obj.region,
+        ];
+        tx.exec_drop(stmt, params)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn process_address_object_types(conn: &mut PooledConn, xml_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Creating address_object_types table...");
+    create_address_object_types_table(conn)?;
+
+    println!("Parsing XML file: {}", xml_path);
+    let file = File::open(xml_path)?;
+    let reader = BufReader::new(file);
+    let mut xml_reader = Reader::from_reader(reader);
+    xml_reader.config_mut().trim_text(true);
+
+    let mut buf = Vec::new();
+    let mut objects = Vec::new();
+    let mut count = 0;
+
+    loop {
+        match xml_reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(ref e)) if e.name().as_ref() == b"ADDRESSOBJECTTYPE" => {
+                let mut obj = AddressObjectType::default();
+                for attr in e.attributes() {
+                    let attr = attr?;
+                    let key = attr.key.as_ref();
+                    let value = attr.decode_and_unescape_value(&xml_reader)?;
+                    match key {
+                        b"ID" => obj.id = parse_i64(&value),
+                        b"LEVEL" => obj.level = parse_i32(&value),
+                        b"NAME" => obj.name = value.to_string(),
+                        b"SHORTNAME" => obj.shortname = value.to_string(),
+                        b"DESC" => obj.description = value.to_string(),
+                        b"UPDATEDATE" => obj.update_date = value.to_string(),
+                        b"STARTDATE" => obj.start_date = value.to_string(),
+                        b"ENDDATE" => obj.end_date = value.to_string(),
+                        b"ISACTIVE" => obj.is_active = parse_bool(&value),
+                        _ => {}
+                    }
+                }
+                objects.push(obj);
+                count += 1;
+                if count % 1000 == 0 {
+                    println!("Processed {} object types", count);
+                    insert_address_object_types(conn, &objects)?;
+                    objects.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                eprintln!("Error at position {}: {:?}", xml_reader.buffer_position(), e);
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !objects.is_empty() {
+        insert_address_object_types(conn, &objects)?;
+    }
+
+    println!("Total processed: {} address object types", count);
+    println!("Data saved to MySQL table: address_object_types");
+
+    Ok(())
+}
+
+fn insert_address_object_types(conn: &mut PooledConn, objects: &[AddressObjectType]) -> Result<(), mysql::Error> {
+    let mut tx = conn.start_transaction(TxOpts::default())?;
+    let stmt = "INSERT INTO address_object_types (id, level, name, shortname, description, update_date, start_date, end_date, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    for obj in objects {
+        let params: &[&dyn ToValue] = &[
+            &obj.id,
+            &obj.level,
+            &obj.name,
+            &obj.shortname,
+            &obj.description,
+            &obj.update_date,
+            &obj.start_date,
+            &obj.end_date,
+            &obj.is_active,
+        ];
+        tx.exec_drop(stmt, params)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
