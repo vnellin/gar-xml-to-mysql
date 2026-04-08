@@ -16,6 +16,11 @@ use mysql::prelude::ToValue;
 use mysql::Value;
 use dotenv::dotenv;
 
+// ANSI escape codes for colors
+const GREEN: &str = "\x1b[32m";
+const YELLOW: &str = "\x1b[33m";
+const RESET: &str = "\x1b[0m";
+
 // Структура для хранения данных об адресном объекте из XML файла ADDRESSOBJECTS
 #[derive(Debug, Default)]
 struct AddressObject {
@@ -154,10 +159,13 @@ fn parse_i64(s: &str) -> i64 {
     s.parse().unwrap_or(0)
 }
 
+// Парсинг строки в i32 с обработкой ошибок (возвращает 0 при ошибке)
 fn parse_i32(s: &str) -> i32 {
     s.parse().unwrap_or(0)
 }
 
+// Парсинг строки в булево значение
+// Поддерживает форматы: "1", "true", "0", "false"
 fn parse_bool(s: &str) -> bool {
     match s.to_lowercase().as_str() {
         "1" | "true" => true,
@@ -166,6 +174,8 @@ fn parse_bool(s: &str) -> bool {
     }
 }
 
+// Определяет тип XML файла по его корневому элементу
+// Анализирует первые теги файла для определения схемы данных
 fn detect_xml_type(file_path: &str) -> Result<XmlFileType, Box<dyn std::error::Error>> {
     let file = File::open(file_path)?;
     let reader = BufReader::new(file);
@@ -249,6 +259,7 @@ fn detect_xml_type(file_path: &str) -> Result<XmlFileType, Box<dyn std::error::E
     Ok(XmlFileType::Unknown)
 }
 
+// Создает таблицу для адресных объектов, если она не существует
 fn create_address_objects_table(conn: &mut PooledConn) -> Result<(), mysql::Error> {
     let create_sql = "
         CREATE TABLE IF NOT EXISTS address_objects (
@@ -273,6 +284,7 @@ fn create_address_objects_table(conn: &mut PooledConn) -> Result<(), mysql::Erro
     Ok(())
 }
 
+// Создает таблицу для типов адресных объектов, если она не существует
 fn create_address_object_types_table(conn: &mut PooledConn) -> Result<(), mysql::Error> {
     let create_sql = "
         CREATE TABLE IF NOT EXISTS address_object_types (
@@ -290,6 +302,8 @@ fn create_address_object_types_table(conn: &mut PooledConn) -> Result<(), mysql:
     Ok(())
 }
 
+// Создает таблицу для отслеживания обработанных файлов
+// Хранит статус обработки каждого файла и сообщения об ошибках
 fn create_files_table(conn: &mut PooledConn) -> Result<(), mysql::Error> {
     let create_sql = "
         CREATE TABLE IF NOT EXISTS files (
@@ -306,12 +320,17 @@ fn create_files_table(conn: &mut PooledConn) -> Result<(), mysql::Error> {
     Ok(())
 }
 
+// Проверяет статус обработки файла в таблице files
+// Возвращает Some(parsed) если файл найден, None если файл не обрабатывался
 fn check_file_status(conn: &mut PooledConn, filename: &str) -> Result<Option<i8>, mysql::Error> {
     let query = "SELECT parsed FROM files WHERE filename = ?";
     let result: Option<i8> = conn.exec_first(query, (filename,))?;
     Ok(result)
 }
 
+// Обновляет статус обработки файла в таблице files
+// Если файл уже существует - обновляет запись, иначе создает новую
+// parsed: 1 - успешно обработан, -1 - ошибка, 0 - в ожидании
 fn update_file_status(
     conn: &mut PooledConn,
     filename: &str,
@@ -334,6 +353,57 @@ fn update_file_status(
     Ok(())
 }
 
+// Мигрирует старые имена файлов с полного пути на относительные (удаляет префиксы ../gar/, ./ и любой путь до gar/)
+fn migrate_old_filenames(conn: &mut PooledConn) -> Result<(), mysql::Error> {
+    let rows: Vec<(String,)> = conn.exec("SELECT filename FROM files", ())?;
+    for (old_filename,) in rows {
+        let mut new_filename = old_filename.clone();
+        // Удалить префикс "./"
+        if new_filename.starts_with("./") {
+            new_filename = new_filename.replacen("./", "", 1);
+        }
+        // Удалить префикс "../gar/"
+        if new_filename.starts_with("../gar/") {
+            new_filename = new_filename.replacen("../gar/", "", 1);
+        }
+        // Найти последнее вхождение "gar/" и обрезать всё до него включительно
+        if let Some(pos) = new_filename.rfind("gar/") {
+            // pos - индекс начала подстроки "gar/"
+            new_filename = new_filename[pos + 4..].to_string(); // +4 чтобы пропустить "gar/"
+        }
+        // Удалить любые ведущие слэши
+        while new_filename.starts_with('/') {
+            new_filename = new_filename.replacen("/", "", 1);
+        }
+        // Если имя изменилось, обновить запись
+        if new_filename != old_filename {
+            // Проверить, существует ли уже запись с новым именем
+            let existing: Vec<(String,)> = conn.exec(
+                "SELECT filename FROM files WHERE filename = ?",
+                (new_filename.clone(),)
+            )?;
+            if existing.is_empty() {
+                conn.exec_drop(
+                    "UPDATE files SET filename = ? WHERE filename = ?",
+                    (new_filename.clone(), &old_filename)
+                )?;
+                println!("Migrated filename: {} -> {}", old_filename, new_filename);
+            } else {
+                // Новая запись уже существует, удалить старую (дубликат)
+                conn.exec_drop(
+                    "DELETE FROM files WHERE filename = ?",
+                    (&old_filename,)
+                )?;
+                println!("Removed duplicate filename: {} (already exists as {})", old_filename, new_filename);
+            }
+        }
+    }
+    Ok(())
+}
+
+// Определяет, нужно ли обрабатывать файл
+// Возвращает false если файл уже успешно обработан и не указан флаг force
+// Возвращает true если файл не обрабатывался, завершился с ошибкой или указан флаг force
 fn should_process_file(conn: &mut PooledConn, filename: &str, force: bool) -> Result<bool, mysql::Error> {
     if force {
         return Ok(true);
@@ -345,6 +415,8 @@ fn should_process_file(conn: &mut PooledConn, filename: &str, force: bool) -> Re
     }
 }
 
+// Обрабатывает XML файл с адресными объектами (ADDRESSOBJECTS)
+// Парсит XML и загружает данные в таблицу address_objects
 fn process_address_objects(conn: &mut PooledConn, xml_path: &str, region: Option<i32>) -> Result<(), Box<dyn std::error::Error>> {
     create_address_objects_table(conn)?;
     println!("Parsing XML file: {} (region: {:?})", xml_path, region);
@@ -388,7 +460,8 @@ fn process_address_objects(conn: &mut PooledConn, xml_path: &str, region: Option
                 objects.push(obj);
                 count += 1;
                 if count % 1000 == 0 {
-                    println!("Processed {} objects", count);
+                    print!("{}Processed {} objects{}\r", YELLOW, count, RESET);
+                    std::io::Write::flush(&mut std::io::stdout()).unwrap();
                     insert_address_objects(conn, &objects)?;
                     objects.clear();
                 }
@@ -407,7 +480,7 @@ fn process_address_objects(conn: &mut PooledConn, xml_path: &str, region: Option
         insert_address_objects(conn, &objects)?;
     }
 
-    println!("Total processed: {} address objects", count);
+    println!("{}Total processed: {} address objects{}", GREEN, count, RESET);
     Ok(())
 }
 
@@ -439,6 +512,7 @@ fn insert_address_objects(conn: &mut PooledConn, objects: &[AddressObject]) -> R
     Ok(())
 }
 
+// Обрабатывает XML файл с типами адресных объектов (ADDRESSOBJECTTYPES)
 fn process_address_object_types(conn: &mut PooledConn, xml_path: &str) -> Result<(), Box<dyn std::error::Error>> {
     create_address_object_types_table(conn)?;
     println!("Parsing XML file: {}", xml_path);
@@ -475,7 +549,8 @@ fn process_address_object_types(conn: &mut PooledConn, xml_path: &str) -> Result
                 objects.push(obj);
                 count += 1;
                 if count % 1000 == 0 {
-                    println!("Processed {} object types", count);
+                    print!("{}Processed {} object types{}\r", YELLOW, count, RESET);
+                    std::io::Write::flush(&mut std::io::stdout()).unwrap();
                     insert_address_object_types(conn, &objects)?;
                     objects.clear();
                 }
@@ -494,7 +569,7 @@ fn process_address_object_types(conn: &mut PooledConn, xml_path: &str) -> Result
         insert_address_object_types(conn, &objects)?;
     }
 
-    println!("Total processed: {} address object types", count);
+    println!("{}Total processed: {} address object types{}", GREEN, count, RESET);
     Ok(())
 }
 
@@ -519,6 +594,8 @@ fn insert_address_object_types(conn: &mut PooledConn, objects: &[AddressObjectTy
     Ok(())
 }
 
+// Определяет тип столбца MySQL на основе имени атрибута и значения
+// Использует эвристики для определения подходящего типа данных
 fn infer_column_type(attr_name: &str, value: &str) -> String {
     let lower_name = attr_name.to_lowercase();
     if value.is_empty() {
@@ -625,6 +702,8 @@ fn to_mysql_value(value: &str, col_type: &str) -> Value {
     }
 }
 
+// Обрабатывает универсальные XML файлы (не ADDRESSOBJECTS и не ADDRESSOBJECTTYPES)
+// Автоматически определяет структуру данных и создает соответствующую таблицу
 fn process_generic_xml(
     conn: &mut PooledConn, 
     file_path: &str, 
@@ -837,7 +916,8 @@ fn process_generic_xml(
                         tx.exec_drop(&insert_sql, params.as_slice())?;
                     }
                     batch_values.clear();
-                    println!("Processed {} records", insert_count);
+                     print!("{}Processed {} records{}\r", YELLOW, insert_count, RESET);
+                     std::io::Write::flush(&mut std::io::stdout()).unwrap();
                 }
             }
             Ok(Event::Eof) => break,
@@ -864,10 +944,12 @@ fn process_generic_xml(
     }
     
     tx.commit()?;
-    println!("Total processed: {} records into table {}", insert_count, table_name);
+    println!("{}Total processed: {} records into table {}{}", GREEN, insert_count, table_name, RESET);
     Ok(())
 }
 
+// Извлекает код региона из пути к файлу
+// Регион определяется по имени родительской директории (две цифры 01-99)
 fn get_region_from_path(path: &Path) -> Option<i32> {
     if let Some(parent) = path.parent() {
         if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) {
@@ -879,7 +961,46 @@ fn get_region_from_path(path: &Path) -> Option<i32> {
     None
 }
 
-fn walk_dir(dir_path: &str, conn: &mut PooledConn, force: bool) -> Result<(), Box<dyn std::error::Error>> {
+// Возвращает относительный путь файла относительно базовой директории
+// Например: base_path = "/home/user/gar", file_path = "/home/user/gar/52/file.xml" -> "52/file.xml"
+fn relative_filename(base_path: &str, file_path: &str) -> String {
+    let base = Path::new(base_path).canonicalize().unwrap_or_else(|_| Path::new(base_path).to_path_buf());
+    let file = Path::new(file_path).canonicalize().unwrap_or_else(|_| Path::new(file_path).to_path_buf());
+    
+    if let Ok(rel_path) = file.strip_prefix(&base) {
+        rel_path.to_string_lossy().to_string()
+    } else {
+        // Если не удалось вычислить относительный путь, пытаемся получить имя файла относительно base_path другими способами
+        // Попробуем удалить префикс "../gar/" или "./" из file_path
+        let mut result = file_path.to_string();
+        if result.starts_with("./") {
+            result = result.replacen("./", "", 1);
+        }
+        if result.starts_with("../gar/") {
+            result = result.replacen("../gar/", "", 1);
+        }
+        // Найти последнее вхождение "gar/" и обрезать
+        if let Some(pos) = result.rfind("gar/") {
+            result = result[pos + 4..].to_string();
+        }
+        // Удалить любые ведущие слэши
+        while result.starts_with('/') {
+            result = result.replacen("/", "", 1);
+        }
+        // Если после преобразований строка не изменилась, попробуем вернуть только имя файла
+        if result == file_path.to_string() {
+            if let Some(name) = file.file_name() {
+                result = name.to_string_lossy().to_string();
+            }
+        }
+        result
+    }
+}
+
+// Рекурсивно обходит директорию и обрабатывает все XML файлы
+// Автоматически определяет регион по имени поддиректории (01-99)
+// base_path - корневая директория, относительно которой вычисляются относительные пути файлов
+fn walk_dir(base_path: &str, dir_path: &str, conn: &mut PooledConn, force: bool) -> Result<(), Box<dyn std::error::Error>> {
     for entry in fs::read_dir(dir_path)? {
         let entry = entry?;
         let path = entry.path();
@@ -889,18 +1010,19 @@ fn walk_dir(dir_path: &str, conn: &mut PooledConn, force: bool) -> Result<(), Bo
                 if name.len() == 2 && name.chars().all(|c| c.is_ascii_digit()) {
                     let region: i32 = name.parse().unwrap_or(0);
                     if region >= 1 && region <= 99 {
-                        walk_dir(path.to_str().unwrap(), conn, force)?;
+                        walk_dir(base_path, path.to_str().unwrap(), conn, force)?;
                     }
                 } else {
-                    walk_dir(path.to_str().unwrap(), conn, force)?;
+                    walk_dir(base_path, path.to_str().unwrap(), conn, force)?;
                 }
             }
         } else if path.is_file() && path.extension().and_then(|s| s.to_str()).map(|ext| ext.to_lowercase()) == Some("xml".to_string()) {
             let file_path = path.to_str().unwrap();
+            let relative_name = relative_filename(base_path, file_path);
             
-            match should_process_file(conn, file_path, force) {
+            match should_process_file(conn, &relative_name, force) {
                 Ok(true) => {
-                    println!("Processing file: {}", file_path);
+                     println!("Processing file: {}", relative_name);
                     let file_type = detect_xml_type(file_path);
                     match file_type {
                         Ok(file_type) => {
@@ -913,7 +1035,7 @@ fn walk_dir(dir_path: &str, conn: &mut PooledConn, force: bool) -> Result<(), Bo
                                     process_address_object_types(conn, file_path)
                                 }
                                 XmlFileType::Unknown => {
-                                    eprintln!("Unknown XML file type: {}", file_path);
+                                     eprintln!("Unknown XML file type: {}", relative_name);
                                     Err("Unknown XML file type".into())
                                 }
                                 _ => {
@@ -923,63 +1045,77 @@ fn walk_dir(dir_path: &str, conn: &mut PooledConn, force: bool) -> Result<(), Bo
                             };
                             match result {
                                 Ok(_) => {
-                                    update_file_status(conn, file_path, 1, None).unwrap_or_else(|e| {
-                                        eprintln!("Failed to update file status for {}: {}", file_path, e);
-                                    });
-                                    println!("Successfully processed {}", file_path);
+                                     update_file_status(conn, &relative_name, 1, None).unwrap_or_else(|e| {
+                                         eprintln!("Failed to update file status for {}: {}", relative_name, e);
+                                     });
+                                      println!("{}Successfully processed {}{}", GREEN, relative_name, RESET);
                                 }
                                 Err(e) => {
                                     let error_msg = e.to_string();
-                                    update_file_status(conn, file_path, -1, Some(&error_msg)).unwrap_or_else(|e| {
-                                        eprintln!("Failed to update file status for {}: {}", file_path, e);
-                                    });
-                                    eprintln!("Error processing {}: {}", file_path, error_msg);
+                                     update_file_status(conn, &relative_name, -1, Some(&error_msg)).unwrap_or_else(|e| {
+                                         eprintln!("Failed to update file status for {}: {}", relative_name, e);
+                                     });
+                                     eprintln!("Error processing {}: {}", relative_name, error_msg);
                                 }
                             }
                         }
                         Err(e) => {
                             let error_msg = format!("Failed to detect XML type: {}", e);
-                            update_file_status(conn, file_path, -1, Some(&error_msg)).unwrap_or_else(|e| {
-                                eprintln!("Failed to update file status for {}: {}", file_path, e);
-                            });
-                            eprintln!("{}", error_msg);
+                             update_file_status(conn, &relative_name, -1, Some(&error_msg)).unwrap_or_else(|e| {
+                                 eprintln!("Failed to update file status for {}: {}", relative_name, e);
+                             });
+                             eprintln!("{}", error_msg);
                         }
                     }
                 }
-                Ok(false) => {
-                    println!("Skipping already processed file: {}", file_path);
-                }
-                Err(e) => {
-                    eprintln!("Failed to check file status for {}: {}", file_path, e);
-                }
+                 Ok(false) => {
+                      println!("{}Skipping already processed file: {}{}", YELLOW, relative_name, RESET);
+                 }
+                 Err(e) => {
+                     eprintln!("Failed to check file status for {}: {}", relative_name, e);
+                 }
             }
         }
     }
     Ok(())
 }
 
+// Главная функция программы
+// Обрабатывает аргументы командной строки, подключается к БД и запускает обработку файлов
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv().ok();
 
-    let mut args = env::args().skip(1);
+    let args: Vec<String> = env::args().collect();
     let mut force = false;
     let mut xml_path = None;
 
-    while let Some(arg) = args.next() {
+    for arg in args.iter().skip(1) {
         match arg.as_str() {
             "-f" | "--force" => {
                 force = true;
             }
             _ => {
-                xml_path = Some(arg);
-                break;
+                if xml_path.is_some() {
+                    eprintln!("Error: multiple XML paths specified");
+                    eprintln!("Usage: xml_to_mysql [-f|--force] <xml_path>");
+                    eprintln!("  <xml_path> - путь к XML файлу или директории с XML файлами");
+                    eprintln!("  -f, --force - принудительно переобработать уже обработанные файлы");
+                    std::process::exit(1);
+                }
+                xml_path = Some(arg.clone());
             }
         }
     }
 
-    let xml_path = xml_path.unwrap_or_else(|| {
-        env::var("XML_PATH").unwrap_or_else(|_| "../gar".to_string())
-    });
+    let xml_path = match xml_path {
+        Some(path) => path,
+        None => {
+            eprintln!("Usage: xml_to_mysql [-f|--force] <xml_path>");
+            eprintln!("  <xml_path> - путь к XML файлу или директории с XML файлами");
+            eprintln!("  -f, --force - принудительно переобработать уже обработанные файлы");
+            std::process::exit(1);
+        }
+    };
 
     let db_url = env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set in .env file");
@@ -989,15 +1125,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = Pool::new(opts)?;
     let mut conn = pool.get_conn()?;
     create_files_table(&mut conn)?;
+    migrate_old_filenames(&mut conn)?;
 
     let path = Path::new(&xml_path);
+    let (base_path, relative_name) = if path.is_file() {
+        let base = path.parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let rel = relative_filename(&base, &xml_path);
+        (base, Some(rel))
+    } else {
+        (xml_path.clone(), None)
+    };
+    
     if path.is_file() {
-        let filename = xml_path.as_str();
-        if should_process_file(&mut conn, filename, force)? {
+        let relative = relative_name.unwrap();
+        if should_process_file(&mut conn, &relative, force)? {
             let file_type = match detect_xml_type(&xml_path) {
                 Ok(ft) => ft,
                 Err(e) => {
-                    update_file_status(&mut conn, filename, -1, Some(&e.to_string()))?;
+                    update_file_status(&mut conn, &relative, -1, Some(&e.to_string()))?;
                     return Err(e);
                 }
             };
@@ -1021,21 +1168,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             match result {
                 Ok(_) => {
-                    update_file_status(&mut conn, filename, 1, None)?;
-                    println!("Successfully processed {}", filename);
+                    update_file_status(&mut conn, &relative, 1, None)?;
+                     println!("{}Successfully processed {}{}", GREEN, relative, RESET);
                 }
                 Err(e) => {
                     let error_msg = e.to_string();
-                    update_file_status(&mut conn, filename, -1, Some(&error_msg))?;
+                    update_file_status(&mut conn, &relative, -1, Some(&error_msg))?;
                     return Err(e);
                 }
             }
         } else {
-            println!("Skipping already processed file: {}", filename);
+            println!("{}Skipping already processed file: {}{}", YELLOW, relative, RESET);
         }
     } else if path.is_dir() {
-        println!("Processing directory: {}", xml_path);
-        walk_dir(&xml_path, &mut conn, force)?;
+         println!("{}Processing directory: {}{}", GREEN, xml_path, RESET);
+        walk_dir(&base_path, &base_path, &mut conn, force)?;
     } else {
         return Err("XML_PATH is neither a file nor a directory".into());
     }
